@@ -1,9 +1,9 @@
 # Quant Pi
 
 This is the Pi fork for [Quant Agent](https://github.com/mwtakoolchi/quant_agent).
-The `quant/v1.5.2` integration branch merges upstream tag
-`v1.5.2` (`b4afdddf44e059c67ccf5097e5317d913521b470`) into the previous
-`quant/v1.5.1` branch. Upstream's MIT license
+The `quant/v1.6.1` integration branch merges upstream tag
+`v1.6.1` (`ef4a1cfcca62b77ad3558337ff3e1c7f6beeadfe`) into the previous
+`quant/v1.5.2` branch. Upstream's MIT license
 and attribution remain in place. Package names stay unchanged so the SDK
 dependency graph can be consumed as one coherent artifact set.
 
@@ -31,8 +31,15 @@ and review the small customization delta. Read API/provider changes, regenerate
 the dependency lock if required with install hooks disabled, then run:
 
 ```sh
+set -eu
 npm ci --ignore-scripts
-npm run build
+revision=$(node -p "require('./nix/model-catalog.json').revision")
+catalog=$(mktemp)
+trap 'rm -f -- "$catalog"' EXIT
+curl -fsSL "https://pi.dev/api/models/revisions/${revision}?types=chat,image,classifier" -o "$catalog"
+printf '%s  %s\n' "${revision#sha256-}" "$catalog" | sha256sum --check
+node packages/ai/scripts/hydrate-model-catalog.ts "$catalog"
+npm run build:offline
 npm run check
 cd packages/coding-agent
 node ../../node_modules/vitest/dist/cli.js --run test/quant-identity.test.ts test/config.test.ts
@@ -41,11 +48,9 @@ node scripts/pack-packages.mjs --offline-model-data --out .artifacts/quant-packa
 ```
 
 Run package tests from their package directory as required by `AGENTS.md`.
-`npm run build` fetches public model catalog data; it does not require provider
-credentials. These catalog responses can change independently of the source
-tag. Preserve the reviewed tarball cohort for exact restoration, including its
-catalog bytes. `npm run hydrate:model-data` hydrates values without rewriting
-typed wrappers; `npm run build:offline` can then reuse those values.
+Use the public model catalog revision pinned by the upstream tag. Its SHA-256
+is checked before hydration and both builds use the same catalog bytes.
+Preserve the reviewed tarball cohort for exact restoration.
 The pack command copies the reviewed source into a private temporary snapshot,
 checks its bytes, then cleans and rebuilds that snapshot before packing. It
 does not overwrite the checkout's dist or run install hooks. Manifest v2 binds

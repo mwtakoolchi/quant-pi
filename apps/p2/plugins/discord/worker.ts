@@ -30,7 +30,7 @@ import {
 import { DOWNLOADS, displayName, durableContext, FILE_CHUNK, Files, findDownload, UPLOADS } from "@p2/app/v1/node";
 import { Extensions, harnessOf, isTopLevel, mainConversation } from "@p2/app/v1/worker";
 import { Conversation } from "../chat/contract.ts";
-import { Attachments, FilesMirror } from "../files/contract.ts";
+import { Attachments } from "../files/contract.ts";
 import { offeredBy } from "../send-file/contract.ts";
 import { mirrorLock } from "../sessions/lock-worker.ts";
 import { Subagents } from "../subagents/contract.worker.ts";
@@ -101,7 +101,6 @@ export default defineFacet((host) => {
 		const harness = harnessOf(self);
 		const files = self.get(Files, {});
 		const attachments = self.get(Attachments, {});
-		const mirror = self.get(FilesMirror, {});
 		return {
 			variant: "server",
 			members: {
@@ -120,8 +119,6 @@ export default defineFacet((host) => {
 						const id = await download(files, file, ctx);
 						if (id) ids.push({ id, name: file.name });
 					}
-					// The Files sheet lists them as it lists the composer's uploads.
-					if (ids.length) await mirror.push(UPLOADS, ctx);
 					const resolved = ids.length
 						? await attachments.resolve({ ids: ids.map((entry) => entry.id), conversation: target }, ctx)
 						: [];
@@ -301,20 +298,27 @@ async function download(
 		const response = await fetch(file.url, { signal: ctx.abortSignal });
 		if (!response.ok || !response.body) throw new Error(`Download failed: ${response.status}`);
 		let offset = 0;
-		let pending = Buffer.alloc(0);
+		// The parts of the next upload chunk, joined once it is full, so each byte is copied once.
+		let pending: Uint8Array[] = [];
+		let size = 0;
 		const reader = response.body.getReader();
 		for (;;) {
 			const { done, value: chunk } = await reader.read();
 			if (done) break;
-			pending = Buffer.concat([pending, chunk]);
-			while (pending.length >= FILE_CHUNK) {
-				await files.append({ upload: begun.upload, offset, bytes: pending.subarray(0, FILE_CHUNK) }, ctx);
+			for (let at = 0; at < chunk.length; ) {
+				const take = Math.min(chunk.length - at, FILE_CHUNK - size);
+				pending.push(chunk.subarray(at, at + take));
+				size += take;
+				at += take;
+				if (size < FILE_CHUNK) continue;
+				await files.append({ upload: begun.upload, offset, bytes: Buffer.concat(pending, size) }, ctx);
 				offset += FILE_CHUNK;
-				pending = pending.subarray(FILE_CHUNK);
+				pending = [];
+				size = 0;
 				if (offset > MAX_UPLOAD_BYTES) throw new Error("Attachment too large");
 			}
 		}
-		if (pending.length) await files.append({ upload: begun.upload, offset, bytes: pending }, ctx);
+		if (size > 0) await files.append({ upload: begun.upload, offset, bytes: Buffer.concat(pending, size) }, ctx);
 		await files.finish(begun.upload, ctx);
 		return file.key;
 	} catch (error) {
