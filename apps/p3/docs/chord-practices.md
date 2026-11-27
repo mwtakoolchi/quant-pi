@@ -1,27 +1,124 @@
-# Building p3 on Chord: practices
+# Building p3 on Chord
 
-For whoever builds p3 (people, agents, the builder after a handoff). **Read in full before every slice**, with
-`names.md`, `decisions.md` and `packages/chord/docs/design.md`. Chord's own plugin guide
-(`packages/chord/docs/plugin-authoring.md`) has the generic rules (layout, imports, named queries, admission,
-reloads, messages); this file is p3's: the shape a p3 plugin has, the rules we decided, and the mistakes we made,
-each with its fix. Add to it whenever a slice teaches something.
+How p3 fits together, what a p3 plugin looks like, the rules, and the mistakes we made with their fixes. Add to the
+mistakes table whenever a package teaches something.
 
-## The shape of a p3 plugin (the sessions plugin, slice 1)
+## How p3 fits together
 
-**One audience per contract.** The owner, a session's worker and the server never share a contract through
-variants; variants are levels of one audience (`viewer`, `participant`). A worker reading its own session gets its
-own contract.
+```text
+pages, terminal clients   not addressable; reach everything through the server (WebSocket /chord, a sign-in)
+        │
+     server               one per Pi: host at Server(), its store, HTTP, every plugin built here at start
+        │                 one link per worker; the server relays clients' holds and calls
+session workers           one process per session: host at Session({ id }), its own store, the worker facets
+```
+
+- **A host** is one participant; **a link** joins two. A plugin never sees processes: it serves objects on a host
+  kind and asks for objects by contract (`ctx.get`, `self.get`); Chord routes and relays.
+- **A plugin** is a folder in a plugins root with one file per facet kind: `server.ts`, `worker.ts` (p3's kinds today;
+  `web` and `terminal` come with the UI). The server builds its server facets with esbuild at each start, and the
+  worker facets when they are first needed (the first worker's start or the first apply, whichever comes first; a
+  later apply builds what changed), then ships them to the workers: a broken worker facet shows its error there, in
+  the first worker's start and the server's log, not at the server's start. A built-in plugin failing fails the start;
+  a plugin of the user's root that fails is reported in the server's log and left out. A plugin imports only `@earendil-works/p3/v1` (and `/v1/server`, `/v1/worker` in those
+  facets), its own files, other plugins' contract files by relative path, and its npm dependencies (inlined).
+  Never Chord directly; never `import()` (plugins load whole, at start).
+- **The store:** the server and every worker have one SQLite store, synchronous (a query blocks the event loop).
+  What is needed while no worker runs lives on the server; the session's own data in the worker's store; never one
+  fact in both.
+- **Admission:** before an object of a remote type is built, its `admit` reads data about the caller and allows (with
+  a value for the factory) or denies. The route to session workers has one too: no worker starts for a session that
+  does not exist, and no worker reaches another session's worker (`apps/p3/src/server.ts`).
+- **Reload:** applying a plugin's new code restarts its live objects on that code; documents and tables stay; running
+  calls finish on the old code. Server first, then workers, then clients. Base code (`src/`, the API, Chord) changes
+  only with a restart. Everything a plugin keeps across a reload is in its store.
+- **The base** (`apps/p3/src/`) is only what must exist before plugins load: per host kind a bootstrap (`server.ts`:
+  the data directory's socket, `server.sock`, which is the lock and the command's channel (`local-socket.ts`); the
+  store, the host, Chord's HTTP and plugins components, the route to session workers; `worker.ts`: the session's
+  lock, store and host, connected to the server), and the registries of process values it serves (`ServerRuntime`,
+  `WorkerRuntime`). Everything else is a plugin: how a session's worker runs (`runner`), who someone is (`sign-in`:
+  the sign-ins, the owner link's page and post), the owner's `stop` and `apply` (`control`, as commands over the
+  socket; there are no control routes over HTTP), the sessions (`sessions`).
+- **The data directory's sockets** (`local-socket.ts`): `server.sock` (the server) and `supervisor.sock` (the
+  background server's supervisor) are each a lock and the command's channel: one JSON request and answer. The trust
+  boundary is the OS user: the directory is 0700, so only the owner's user can make or reach a socket there, and every
+  process of that user may ask (the owner's programs, plugins, an agent's tools); no token travels. The start checks
+  the data directory and its immediate parent only (`files.ts`), no ancestor above it (ERNDL-1059). POSIX only: p3
+  refuses to start on Windows, where a named pipe is reachable by every local user (ERNDL-1059). A socket file a
+  killed holder left is cleared and taken under a kernel-owned guard (Chord's `processLock`,
+  `@earendil-works/chord/workers/child`), so two starters after a crash cannot both win; the guard is held for
+  milliseconds, and a start that waits 10 s for it fails naming it (on Linux any local user can hold that name). A
+  release removes the file only while it is still its own (same inode). Socket paths are short (108 bytes on Linux and Android, 103 on macOS):
+  the start refuses a data directory too long for its longest socket, `supervisor.sock`.
+- **Failures:** a failure nobody awaits goes to `reportError` (stderr now, telemetry later). A failed server store
+  (`storage_failed`: a commit whose outcome is unknown) is not one of those: the server closes and exits non-zero,
+  and the supervisor starts it again.
+- **Session workers:** the route's `resolve` asks the runner the base uses: the one runner of `WorkerRunners` (the
+  `runner` plugin's) with the wraps of `WorkerRunnerWraps` composed over it in plugin order; the status's pids (what
+  `p3 stop` kills), the apply's workers step and `testServer`'s `workers` ask the same. To change how workers run
+  (run some sessions elsewhere, count or delay starts), contribute a wrap, never a second runner: a second contribution
+  to `WorkerRunners` is a misconfiguration, reported as a conflict naming both plugins and not used (the first by plugin
+  name is). A wrap that runs sessions elsewhere answers `pids()` for its own workers plus `inner.pids()`, and keeps
+  what it runs in its object: the base composes it again when the runner or a wrap changes. The `runner` plugin forks
+  one process per session, its directory `<data directory>/workers/<session id>` (ids are the sessions plugin's UUIDs). A worker
+  stops itself once it was idle for its idle time (the runner's worker facet: no holds, calls, jobs or lingering
+  objects, and every `WorkerBusy` count 0; the harness contributes "a run is active"); its store's commits settle
+  first.
+  A crashed worker fails its session until `retry` or an apply. After a server restart the sessions plugin's waker
+  starts the workers of every `working` session. One worker per session store: a worker takes its session's lock
+  (Chord's `processLock`, named `p3-session:<data directory>/workers/<id>` by the runner; the kernel owns it, so a
+  killed worker leaves nothing behind) before it opens the store, so a successor (after a server's crash, or a reload
+  of the runner) waits until the previous worker exited.
+
+## The API (`@earendil-works/p3/v1`)
+
+| Module | What you get |
+| --- | --- |
+| `/v1` | everything of Chord's root (`remote`, `local`, `method`, the schema helpers, `defineTable`, `query`, `queries`, `defineState`, `defineRegistry`, `allow`, `deny`, `forbidden`, `invalid`, ...), `BACKGROUND_CONTEXT`, `Context`, `withAbortSignal`, `withCancel`, `JsonValue`, `defineFacet` typed with p3's principals, the host kinds `Server()` and `Session({ id })`, the helpers `forward`, `contribute`, `until(watchable, done, context)` (the first value for which `done` holds; the base, the plugins and the tests wait with it) and `reportError` (a failure nobody awaits: stderr now, telemetry with the telemetry package), `P3Principal`, and the contracts p3 promises to third-party plugins (the sessions plugin's: `Sessions`, `SessionsList`, `SessionFacts`, `SessionWorker`, `SessionStart`, `SessionRow`, `SessionState`) |
+| `/v1/server` | Chord's HTTP surface (`Http`, `Authenticators`, cookies), `ServerRuntime` (the data directory, the machine's OS user and host name, the host, the store, the route to workers, apply, stop), `WorkerRunners` (the one runner) and `WorkerRunnerWraps` (how a plugin changes how session workers run), `LinkOpened` (hooks on accepted links), `ServerCommands` (what `p3` runs over the data directory's socket, for the owner's OS user: `stop`, `apply`, `owner-link`), `SessionRoute`, the worker control messages, the rollout types, Chord's `processLock` and `clearStaleLock` (a session's lock) |
+| `/v1/worker` | `WorkerRuntime` (the session, the host, the store, the directory, the idle time, `close`), `WorkerBusy` (counts that keep the worker alive) |
+| `/v1/testing` | for a plugin's `test/` folder only. `testPlugin(root, { kind: "server" } or { kind: "worker", session }, context)`: Chord's plugin tier with p3's API, kinds, modules and principals, and the base's own facet as the real host has it (`ServerRuntime` of a server that does not listen, starts no worker and applies nothing; or `WorkerRuntime` and `WorkerBusy`), each test with a temporary directory of its own, removed at `close`. `testServer({ plugins }, context)`: p3's real server on a temporary data directory with the built-in plugins and the plugins under test, workers as real processes, `client(ctx)` signed in as the owner (`testing.md`, tier 3); `ownerClient`, `ownerCookie` |
+
+Principals are identity only: `{ kind: "person", id, name }`, `{ kind: "worker", session }`, `{ kind: "server" }`.
+The owner is a person too, the one whose row says so (decision "The owner is a person"). What a person may do, being
+the owner among it, is data, read by admissions (`admitSession`, `admitThing`, `admitApp`, `admitOwner`), never
+stored in the principal.
+
+A plugin of another root (a third party's, in `<data directory>/plugins`) reaches the built-in plugins' contracts only
+through the API (Chord decision "The app kit, point 5"): a relative path out of its root is a build error. The sessions
+plugin's `contract.ts` is part of `/v1` through that re-export (v1 stays changeable until p3 is done).
+
+Missing today (ask Mario, `process.md`): `withoutAbortSignal` and `pluginFile` are not exported; there is no `web` or
+`terminal` facet kind yet.
+
+## The shape of a p3 plugin (the sessions plugin, `apps/p3/plugins/sessions/`)
+
+```text
+package.json         { "name": "@earendil-works/p3-sessions", "private": true, "type": "module" }
+contract.ts          contracts every kind imports (one per audience)
+contract.server.ts   the store's contract, for server facets only
+server.ts            the server facet: the table, the store, the views
+worker.ts            the worker facet
+test/server.test.ts  the plugin tier test of the server facet (`testPlugin` of `@earendil-works/p3/v1/testing`);
+                     end-to-end cases sit beside it (`testServer`, as the sign-in plugin's do)
+```
+
+**One audience per contract.** The owner, a session's worker and the server never share a contract; what some callers
+of one audience may do and others not is a `grantable(...)` member or a flag their admission grants (Chord slice 15:
+`state: { history: grantable(...) }`, `methods: { send: grantable(method(...)) }`, `flags: { export:
+messages.message("…") }`, the label a message of the plugin's `messages.ts`, which the contract file may import: Chord's
+`plugin-authoring.md`, "What a plugin may import"). A worker reading its own session gets its own contract.
 
 ```ts
 // contract.ts: what other plugins and facets import
 export const Sessions = remote("sessions.sessions", { version: 1, params: {}, hostAddress: () => Server(),
-	variants: { owner: { methods: { create: method(obj({ title: opt(Title) }), str()), rename: …, archive: …, restore: … } } } });
+	methods: { create: method(obj({ title: opt(Title) }), str()), rename: …, archive: …, restore: … } });
 export const SessionsList = remote("sessions.list", { version: 1,
 	params: { app: str(), set: oneOf("active", "archived"), view: str() },          // view: the screen's own id
 	hostAddress: () => Server(),
-	variants: { owner: { state: { list: obj({ rows: arr(SessionRow), moreAfter: bool() }) }, methods: { more: method() } } } });
+	state: { list: obj({ rows: arr(SessionRow), moreAfter: bool() }) }, methods: { more: method() } });
 export const SessionFacts = remote("sessions.facts", { version: 1, params: {}, hostAddress: () => Server(),
-	variants: { worker: { state: { session: union([SessionRow, nul()]) } } } });   // the worker's own row: its principal names it
+	state: { session: union([SessionRow, nul()]) } });   // the worker's own row: its principal names it
 
 // contract.server.ts: the store, for server facets only; other objects read its named queries
 export const SessionsStore = local("sessions.store", { version: 1, params: {}, members: {
@@ -60,132 +157,116 @@ host.serve(SessionsStore, (_params, self) => {
 **Views forward; lists are `self.list`; a worker follows its row with `self.liveQuery`.**
 
 ```ts
-host.serve(Sessions, (_params, principal, self) => {
-	if (principal.kind !== "owner") throw forbidden("sessions: the owner's");
+host.serve(Sessions, (_params, principal, _admitted, self) => {      // admitted as the owner: a person
 	const store = self.get(SessionsStore, {});
-	return forward(store, Sessions, "owner", {                        // members taken from the store, by the contract's names
-		create: ({ title }, ctx) => store.create({ title: title ?? "", creator: { kind: "owner" } }, ctx),   // one that needs the caller
+	const by = { kind: "person", id: principal.id } as const;
+	return forward(store, Sessions, {                        // members taken from the store, by the contract's names
+		create: (args, ctx) => store.create({ ...args, by }, ctx),     // one that needs the caller
 	});
-});
+}, { admit: admitOwner });
 
-host.serve(SessionsList, ({ app, set }, principal, self) => {
-	if (principal.kind !== "owner") throw forbidden("sessions: the owner's");
+host.serve(SessionsList, ({ app, set }, principal, { every }, self) => {   // `every`: the owner's row, live
 	const list = self.list("sessions", [[self.get(SessionsStore, {}).sessions[set], { app }]], { first: 50 });
-	return { variant: "owner", members: { list: list.value, more: (ctx) => list.more(ctx) } };
-});
+	return { list: list.value, more: (ctx) => list.more(ctx) };
+}, { admit: admitList });
 
 host.serve(SessionFacts, (_params, principal, self) => {
 	if (principal.kind !== "worker") throw forbidden("sessions: a session's worker only");
 	const found = self.liveQuery(self.get(SessionsStore, {}).sessions.one, { id: principal.session }, { first: 1 });
-	return { variant: "worker", members: { session: self.derive([found], ([{ rows }]) => rows[0] ?? null) } };
+	return { session: self.derive([found], ([{ rows }]) => rows[0] ?? null) };
 });
 ```
 
-**No worker starts for a session that does not exist.** The session route's admission reads data through a contract the API owns
-(`SessionRoute`, `@earendil-works/p3/v1/server`), served by the sessions plugin (`src/session-route.ts`, `sessionExists`).
-
-**Helpers in p3's API** (`src/kit/`): `forward(store, Remote, variant, own?)` (a view's members from a store,
-by the remote contract's names; never derive a public contract from a store: it would publish whatever internal
-member is added next); `contribute(host, name, register)` (an object that only contributes, when a contribution
-needs a reference or a native). No stale-worker check exists or is needed (below).
+**Helpers in p3's API:** `forward(store, Remote, own?)` fills a view's members from a store by the remote
+contract's names (never derive a public contract from a store: it would publish whatever internal member is added
+next); `contribute(host, name, register)` makes an object that only contributes, when a contribution needs a
+reference or a native.
 
 ## Rules
 
 **Data**
-- One owner per datum, written only through it. **No copies** of a value in a second place (no facts document beside
-  a row, no last touch mirrored into another plugin's row): read it with a named query, a join or `exists`.
+- One owner per datum, written only through it. **No copies** of a value in a second place: read it with a named
+  query, a join or `exists`.
 - **No hidden caps.** A list is `self.list` with `more`; a set that decides access is read whole or fails closed when
   it has more rows than it read. Never `{ first: 1000 }` and hope.
 - Index and order columns are never optional (store "none" as 0, show `null`). Every named query says in a comment
-  which index serves its condition and order, and a plan test (`EXPLAIN QUERY PLAN` on the statements Chord runs, as
-  `apps/p3/test/plans.test.ts` does) proves it. A list's whole order, the key Chord appends included, must be its
-  index's order, or SQLite sorts every page: one index per list's order. An `inArray` on one column with an order on
-  another walks the order's index (order by the `inArray` column first).
-- A write that changes a few columns is a `tx.update` (a touch, a rename), never a `put`: readers that depend on none
-  of the columns skip, the others probe once.
-- Hot details (tokens streaming, tool progress, timers) never reach a table a list reads. A session's row holds
-  transitions only (state, last touch).
-- Node's SQLite is synchronous: a query blocks the event loop. Offsets and counts read every row they pass:
-  `self.count` is exact and expensive, used only where a key or an index bounds it; lists use "more".
+  which index serves its condition and order, and a plan test proves it (`testing.md`). A list's whole order, the key
+  Chord appends included, must be its index's order, or SQLite sorts every page: one index per list's order. An
+  `inArray` on one column with an order on another walks the order's index: order by the `inArray` column first.
+- A write that changes a few columns is a `tx.update`, never a `put`: readers that depend on none of the columns skip.
+- Hot details (tokens streaming, progress, timers) never reach a table a list reads. A session's row holds
+  transitions only.
+- Counts read every row they pass: `self.count` only where a key or an index bounds it; lists use `more`.
+- A table's definition (columns, key, indexes) is part of its version: changing it means a new version and a
+  migration. Chord refuses to open a version recorded with another definition ("a history edited in place"); before
+  p3's first release a data directory of an older build is deleted instead.
 
 **Lists**
-- One remote object per screen, the screen's own id in its params; `self.list` tiles internally between fixed
-  bookmarks, so rows that reorder leave no gap and no duplicate, and `more` sends only new rows. Never chain pages,
-  never grow "the first n".
-- Drive a list from what the person has (their teams, their shares, what they created), each a source of one
-  `self.list`; an `exists` is never the selective part of a list.
-- A screen composed from several plugins (the sidebar) is a server object per person composing small reads in
-  memory; the client gets a range.
-- An open list grows with what is created: a new row enters its first page, so a list can show more than one page
-  without `more`. A test that wants "the first page, then `more`" opens the list after creating the rows.
-- Reads are not shared between readers yet (Chord's carry-over): two objects reading the same named query with the
-  same arguments are two reads, and a write runs both. When it matters, one local object per entity holds the read
-  and the others read it.
+- One remote object per screen, the screen's own id in its params; `self.list` tiles pages between fixed bookmarks,
+  so rows that reorder leave no gap and no duplicate, and `more` sends only new rows. Never chain pages, never grow
+  "the first n".
+- Drive a list from what the person has (their memberships, their shares, what they created); an `exists` is never
+  the selective part of a list.
+- A screen composed from several plugins (the sidebar) is one server object per person composing small reads.
+- A new row enters an open list's first page: a test that wants "the first page, then `more`" opens the list after
+  creating the rows.
+- Two objects reading the same named query with the same arguments are two reads; when it matters, one local object
+  per entity holds the read and the others read it.
 
 **Access**
-- A person's data comes from admission, never from params. Params only narrow inside what the admission allows
-  (the club's team page takes its team from the admission).
-- App-specific views check the session's **current** app: cleanup after a move is not an access boundary.
-- Conditions are built by server code; clients send values. A condition passed as data is a trust boundary
-  (`whereNode` checks it).
+- A person's data comes from admission, never from params. Params only narrow inside what admission allows.
+- App-specific views check the session's **current** app.
+- Conditions are built by server code; clients send values only.
 - Per-person rows (pins, unread marks) are filtered by the person, not only by the access condition.
-- Admission values are small (a mode, a role); what a list shows is its query's argument, not the admitted value.
+- Admission values are small (a mode, a role).
 - No `self.job` in an admitted type: work for a person lives in a local store, carries the person, asks again on
   every run.
-
-**Workers**
-- Plugins never check whether a call comes from a worker that is gone: Chord's workers component closes an exiting
-  worker's link and settles its queued commits before it publishes the exit or starts a successor. Data kept across a
-  worker's runs is tagged with `ctx.incarnation`.
+- Workers: never check whether a call comes from a worker that is gone; the runner publishes a worker's exit only
+  after its link is closed (nothing it sent is handled later) and the server's store settled the commits its calls
+  queued. Data kept across a worker's runs is tagged with `ctx.incarnation`.
 
 **Reload**
-- Everything a plugin keeps across a reload is in its store's tables and documents; writables start over. A list's
-  bookmarks are kept by its object in memory: they survive a reload, not a server restart (the screen opens it anew). Readers of a restarting store re-read on its successor; nothing is stale.
-- Every slice edits and reloads each plugin it touches while it is used (a list open, a worker running), in a test:
-  nothing lost, no error.
+- Everything kept across a reload is in the store's tables and documents; writables start over. A list's bookmarks
+  survive a reload, not a restart.
+- Edit and reload every facet you touch while it is used (a list open, a worker running), in a test: nothing lost, no
+  error. One decided exception: a reload of the sign-in plugin closes every `/chord` link its `SignIns` tracked
+  (the next object could never close them); their clients sign in again.
+- A contribution made by a native's successor comes after the apply returns: a reload of the runner plugin closes the
+  old runner (its workers exit) before the new one is contributed, so between the apply's answer and that
+  contribution no runner exists (holds wait for it; the route continues with the next runner). A test waits for it
+  with `until` on the `WorkerRunners` registry, never on the apply's answer.
 
-## Releases
+**Releases** (p3 runs from the checkout and as an installed release; both must work)
+- Plugins ship as source and are built at start; their tests live in their `test/` folder (the release leaves it
+  out).
+- Node flags go into the worker's `execArgv` (`apps/p3/src/install.ts`), never only into `npm test`.
+- A package that changes what the release ships runs `npm run release:p3:local` (`testing.md`).
 
-p3 runs two ways: from the checkout (TypeScript through `--conditions=source`) and as the installed release
-(`npm run release:p3:local`, slice 26: base code bundled with Chord inlined, plugins as source). Both must work.
+**Values handed to Chord**
+- Never change a value after you handed it to Chord (a state value, an admission's value, params, a method's
+  arguments or result, a condition): make a new one. Chord keeps it without a copy and compares by identity first, so
+  the same object changed in place reads as "unchanged": no rebuild, no update, nothing reported (Chord decision
+  "Values handed to Chord are never changed afterwards", 2026-11-26; `plugin-authoring.md`, "Values you hand to
+  Chord"). In-memory indexes that answer admissions (the things plugin's access index) hand out a new answer object
+  for every changed answer and keep the old one untouched.
 
-- Base code asks `src/install.ts` where p3's files are; it never builds paths from `import.meta` itself.
-- Plugins ship as source: they import only the API and their own files, and their tests end in `.test.ts` (the build
-  leaves those out).
-- A new base-code dependency is inlined into the bundle or added to the build's list of allowed externals (the build
-  fails on any other).
-- Node flags go into the launcher or the session worker's `execArgv`, never only into `npm test`.
-- A slice that touches base code runs `release:p3:local` (its release tests) before reporting.
-
-## Tests
-
-- Three tiers: plugin (`testPlugin`), topology (server and workers in one process, `test/topology.ts`), end to end
-  (the real `startP3`, a forked worker, a WebSocket client). Most coverage in the topology tier.
-- One test per case of the brief; a test waits for an effect it caused (`test/until.ts`), never for a pattern that
-  may already be there; nothing may fail in the background but the refusals the test asked for.
-- **Every reproduction a reviewer writes becomes a regression test** in the repository.
-- **Mutation check before reporting:** undo each fix and each rule one at a time in a copy under `/tmp`; a test must
-  fail for each. A rule no test catches is untested.
-- Where a rule is subtle (skip rules, tiling), a randomized test compares the optimized result with a fresh run,
-  across several owners and group commits, checked after every frame.
-- Numbers: `bench/slice-<n>.ts`, at the sizes the brief states (1k, 10k, 100k rows), medians of 20 or more runs,
-  the first (cold) run reported apart, on slayer; a worker's memory as its private memory (USS), and its total for
-  several workers at once.
-- The mutation copy needs its own package links: copy `apps/p3` to `/tmp/x/apps/p3` and make
-  `/tmp/x/node_modules/@earendil-works/` a directory of links: `p3` to the copy, every other entry to the repository's
-  (a mutation in Chord copies `packages/chord` too and links `chord` to it). Linking the whole scope resolves p3 back to
-  the checkout, and mutations take no effect. A mutation must keep its imports used: an unused import trips the
-  build's externals check.
-- A failed case leaves no socket or launched process open (`finally`, `t.after`, `--test-force-exit`): one leak hangs
-  the whole runner. Supervisors are detached, so a mutation runner kills them by command line.
-- Reload tests reload every facet the slice touches while it is used: the server's (a list open) and the worker's (the
-  owner holding the worker's object).
+**Code** (the Chord v2 code style of the root `AGENTS.md`, for plugin code too)
+- One concept per file, named after it; the first line says what the file is for; the public entry first, helpers
+  below in the order used.
+- Every export has a one-line doc comment. Comments explain a non-obvious why, never what the next line does.
+- Short functions with one job; no boolean flag parameters; never the same lines twice; context last
+  (`fn(args, ctx)`).
+- Tagged unions for states and results; casts only where TypeScript cannot express an invariant, with a why; runtime
+  checks only at trust boundaries (wire input, schema-checked arguments, files people edit), each named.
+- Caches are `WeakMap`s keyed by their owner, with a GC test; no module-level strong caches; no hot-path work nobody
+  asked for.
+- Names from `names.md`; no `any`; no inline imports; no dev or test modes.
 
 ## Mistakes we made (and the fix)
 
 | Mistake | Fix |
 | --- | --- |
-| The newest 200 as "the list" (slice 1, first build) | `self.list` with `more` |
+| The newest 200 as "the list" | `self.list` with `more` |
 | A facts document beside each row, written twice | the worker reads its row with `self.liveQuery` by id |
 | Two page objects tiled by row number: a row moving to the top fell between them | one list per screen; pages bounded by bookmarks inside `self.list` |
 | Growing a window ("first 100, then 150") re-sent every loaded row | `more` on the same object: only new rows travel |
@@ -196,23 +277,32 @@ p3 runs two ways: from the checkout (TypeScript through `--conditions=source`) a
 | An `exists` as the selective part of a person's list: a guest's list walked the whole app | drive the list from the person's own rows |
 | `inArray(state)` ordered by `lastTouch` walked all 10,000 rows | order by the `inArray` column first |
 | Mirroring last touch into the team's row to make the order cheap | a keyed probe skips reads a write cannot affect; no copy |
-| A count behind a hot column | count only what a key or an index bounds, never behind a column every touch writes |
+| A count behind a hot column | count only what a key or an index bounds |
 | A whole store exposed as a remote contract | an explicit contract and `forward` |
-| Seven plugins checking a worker's generation by hand | the workers component guarantees it |
-| A list cost measured once, after a start (2.3 ms, cold) | medians of 20 or more runs (0.7 ms warm), the cold run apart |
-| A mutation copy that still resolved `@earendil-works/p3` to the checkout | its own package links |
-| One index for two lists: the archived list's tie-break on the key was not in its index, so SQLite sorted every page | one index per list's order, and a plan test |
-| A revoked device's open socket kept working (inherited from Chord's kit) | a sign-in closes its own links (`links.opened`'s `close`), never `host.revoke` (it ends shared objects for every device) |
-
-## How we work
-
-`workflow.md` is the process; this is what it means for the builder:
-
-- **Models:** builders are Opus. Fable plans and reviews, never builds (owner, 2026-11-15). Sol and Astra review.
-
-- Read the brief's "Read first" list and this file in full before touching code. Never present an invented API: real
-  with its file, or marked PROPOSED.
-- Fill out the brief before building: p2's features first. Every decision goes to the owner, one at a time, with an
-  example, options and a recommendation, and into `decisions.md` at once.
-- Keep it small: copy only what a slice needs, cut what it does not use, split by concept.
-- Commit only after the owner's review; docs may be committed earlier. Stage explicit paths, never `git add -A`.
+| Seven plugins checking a worker's generation by hand | the runner counts a worker's exit once the commits its calls queued settled |
+| A test plugin re-declared another plugin's contract (a second root cannot import it): Chord refused the different schema | the API re-exports the contracts p3 promises; a plugin of another root imports them from there |
+| `"report" in entry` to tell apart the members of an untagged union | tagged unions (`kind`), a `switch` on the tag; `in` only at a trust boundary on an `unknown` value |
+| The worker's bundle imported the server's API module, and with it Chord's HTTP stack (`ws`, `node:http`) | the API modules per process (`SERVER_MODULES` in `server.ts`, `WORKER_MODULES` in `worker.ts`); the release's lean check catches it |
+| One index for two lists: the archived list's tie-break was not in its index, so SQLite sorted every page | one index per list's order, and a plan test |
+| A revoked device's open socket kept working | a sign-in closes its own links (`links.opened`'s `close`), never `host.revoke` (it ends shared objects for every device) |
+| Files of a few lines each (`modules-server.ts`, `worker-core.ts`, `channel.ts`, ...) spread a concept over the tree | a few lines go into the file that uses them; split only a second concept, never for size |
+| A secret file linked into place: Android forbids hard links, p3 could not start | write a temporary file, then rename it |
+| The command sent the owner token to whatever listened on the port `running.json` named: a lock any local user could hold, a file a crash left | the data directory's socket is the lock and the channel: only the owner's processes reach it, the holder answers what it is, no token travels |
+| A crashed server's successor started a session's worker while the previous one still closed the same store | a lock per session, taken before the store opens; the successor waits for it |
+| A session lock of p3's own (sockets in a `locks/` directory, a wait for their close) beside Chord's `processLock`, which is that lock | Chord's `processLock`, named per session; check Chord before building a mechanism it may have |
+| A test helper read `/proc/<pid>/task/<pid>/children`, which Android's kernel lacks | scan `/proc/*/stat` for the parent |
+| A worker thread per code-mode script (p2): 10 to 28 MiB per worker | QuickJS inline, opened on first use |
+| Braille glyphs for the working dots: Android's font draws one frame in the wrong column | draw the dots ourselves |
+| Two starters after a crash both found the killed server's socket file stale, both removed it and both took the lock: a second look at the inode narrowed the window, never closed it | clear and take a socket under a kernel-owned guard (Chord's `processLock`); a release removes only its own file (same inode) |
+| An apply that came while a worker's start still awaited its preparation (the lock directory) shipped nothing to it: the start had read the scripts, the apply saw no worker yet | a rollout reaches every worker of the runner, a start that has not forked yet included |
+| Private file modes, the data directory's refusals and the session lock had no test: undoing them left the suite green | the mutation check for every rule (`testing.md`, rule 9), modes and locks included |
+| A persisted state with a random `initial` (the cookie's key): an initial value is never stored, so every start made a new key and signed every browser out | an empty initial value, and a generated one written once; a restart test |
+| The base's composed `LinkOpened` made each link's disposer inside the function that had the request: V8 keeps one context per scope, so every open link kept its request (headers, cookie) | a closure that outlives its call is made in a function of its own, given only what it needs; a GC test through the composed registry |
+| A failed store (`storage_failed`) was only logged: the server answered `running` with a closed host | the server closes and exits non-zero; the supervisor starts it again |
+| A second runner contributed to change how workers run (it sorted first, so the route used it): the first runner still ran a held worker, and the status, which named only the second's, hid it from `p3 stop` | one runner; a plugin contributes a wrap (`WorkerRunnerWraps`) over it, and a second runner is reported as a conflict |
+| A built-in app took a new view token through `/v1/web`: on a running server that is the page's base bundle, built at start, so after an apply the token was `undefined` and the app threw | built-in plugins import each other's contract files by path; what comes through `/v1` is the base, which changes only with a restart |
+| The login kind's create hook took its maker from `ctx.principal`: the hook runs inside the things store's `create`, whose caller is the server code holding the store, so every login looked made by the server | the things plugin hands the hook its maker (`by`); never read a caller from a `ctx` that passed through another plugin's store |
+| A test waited for a worker's state by reading Linux's `/proc/<pid>/stat` (stopped by `SIGSTOP`): on a POSIX system without `/proc` it never saw it | the process says it over IPC (a socket the test listens on) or writes a marker file; the test answers to let it go on |
+| A workspace's removal read a table again (`tx.get`) after a `deleteWhere` on it in the same transaction: Chord refuses that | read everything a transaction needs first, then write; the deletes come last |
+| A list's names were a `liveQuery` whose arguments derived from a followed source (the access index's rows): Chord refuses a reader whose arguments read a followed source | read what such a list shows inside the followed computation (the index's probe reads the names before each computation; a rename tells the probes) |
+| A prefix read with no order (`under` a path): Chord orders by the key, so SQLite sorted every page | order by the indexed column the prefix runs on; a plan test |
