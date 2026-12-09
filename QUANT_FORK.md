@@ -1,9 +1,9 @@
 # Quant Pi
 
 This is the Pi fork for [Quant Agent](https://github.com/mwtakoolchi/quant_agent).
-The `quant/v1.6.1` integration branch merges upstream tag
-`v1.6.1` (`ef4a1cfcca62b77ad3558337ff3e1c7f6beeadfe`) into the previous
-`quant/v1.5.2` branch. Upstream's MIT license
+This integration merges upstream tag `v1.8.0`
+(`867444aa64f64a5dd69efe74a620530fa5fd37ea`) into the Quant v1.6.1 SDK.
+Upstream's MIT license
 and attribution remain in place. Package names stay unchanged so the SDK
 dependency graph can be consumed as one coherent artifact set.
 

@@ -16,6 +16,12 @@
 			}
 		}
 	},
+	"overrides": [
+		{
+			"includes": ["packages/chord/src/react/**"],
+			"linter": { "rules": { "correctness": { "useExhaustiveDependencies": "error" } } }
+		}
+	],
 	"formatter": {
 		"enabled": true,
 		"formatWithErrors": false,
