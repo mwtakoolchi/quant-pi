@@ -1,8 +1,8 @@
 # Quant Pi
 
 This is the Pi fork for [Quant Agent](https://github.com/mwtakoolchi/quant_agent).
-This integration merges upstream tag `v1.8.0`
-(`867444aa64f64a5dd69efe74a620530fa5fd37ea`) into the Quant v1.6.1 SDK.
+This integration merges upstream tag `v1.10.0`
+(`23b38e60d3506a7fefc2b31db65e680f4d7a8350`) into the Quant v1.8.0 SDK.
 Upstream's MIT license
 and attribution remain in place. Package names stay unchanged so the SDK
 dependency graph can be consumed as one coherent artifact set.
@@ -18,6 +18,9 @@ namespace. Quant Agent supplies its own explicit tools, model transport and
 private session directory through the SDK. Project tools run inside the
 product's workspace sandbox. The product disables ambient extensions,
 host shell execution, telemetry, cache warming and automatic provider retries.
+Quant registers its research tools directly at session creation. It does not
+rely on codemode discovering tools from late `tool_call` handlers. Keep research
+preflight and trading permissions in Quant Agent's own services when merging Pi.
 
 ## Upstream updates
 
@@ -28,28 +31,39 @@ changes. Do not update an installed product directly from a moving branch.
 For a new release, fetch upstream tags and create a candidate branch from the
 current Quant integration branch, then merge the selected release tag. Resolve
 and review the small customization delta. Read API/provider changes, regenerate
-the dependency lock if required with install hooks disabled, then run:
+the dependency lock if required with install hooks disabled, then run the checks below.
+
+For v1.10.0, the catalog pinned in the upstream Nix build omits a model
+required by the tag's typed tests. Use the official v1.10.0 pi-ai package
+as a data source only. Verify its exact SHA-512 before reading the JSON files.
+All JavaScript and declarations are built locally. The two Chord examples
+include the lint fixes from upstream `7175d0663`.
 
 ```sh
 set -eu
 npm ci --ignore-scripts
-revision=$(node -p "require('./nix/model-catalog.json').revision")
-catalog=$(mktemp)
-trap 'rm -f -- "$catalog"' EXIT
-curl -fsSL "https://pi.dev/api/models/revisions/${revision}?types=chat,image,classifier" -o "$catalog"
-printf '%s  %s\n' "${revision#sha256-}" "$catalog" | sha256sum --check
-node packages/ai/scripts/hydrate-model-catalog.ts "$catalog"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+npm pack --ignore-scripts --pack-destination "$scratch" @earendil-works/pi-ai@1.10.0
+archive="$scratch/earendil-works-pi-ai-1.10.0.tgz"
+test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = 'hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g=='
+mkdir -p packages/ai/src/providers/data
+tar -xzf "$archive" --no-same-owner --strip-components=4 -C packages/ai/src/providers/data \
+  --wildcards 'package/dist/providers/data/*.json'
+npm run check:model-data
 npm run build:offline
 npm run check
 cd packages/coding-agent
 node ../../node_modules/vitest/dist/cli.js --run test/quant-identity.test.ts test/config.test.ts
+cd ../ai
+node ../../node_modules/vitest/dist/cli.js --run test/supports-xhigh.test.ts
 cd ../..
 node scripts/pack-packages.mjs --offline-model-data --out .artifacts/quant-packages
 ```
 
 Run package tests from their package directory as required by `AGENTS.md`.
-Use the public model catalog revision pinned by the upstream tag. Its SHA-256
-is checked before hydration and both builds use the same catalog bytes.
+For future tags check the pinned public model catalog against the typed
+tests first. Use the same verified provider data in both builds.
 Preserve the reviewed tarball cohort for exact restoration.
 The pack command copies the reviewed source into a private temporary snapshot,
 checks its bytes, then cleans and rebuilds that snapshot before packing. It
