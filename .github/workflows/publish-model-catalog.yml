@@ -16,11 +16,6 @@ on:
       - 'scripts/model-catalog-minimum-version.mjs'
       - 'scripts/model-catalog-protocol.ts'
       - 'scripts/publish-model-catalog.mjs'
-  # GitHub schedules use UTC. Run hourly candidates across the CET/CEST
-  # boundaries; the publish job only uploads at 10:17, 12:17, and 14:17
-  # Europe/Vienna time.
-  schedule:
-    - cron: '17 8-13 * * 1-5'
   workflow_dispatch:
     inputs:
       source_ref:
@@ -39,7 +34,11 @@ permissions:
 
 jobs:
   generate:
-    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main') }}
+    # Forks validate PRs and manual requests without initiating an upstream release after CI.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.repository == 'earendil-works/pi' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     env:
       SOURCE_REF: ${{ github.event.workflow_run.head_sha || inputs.source_ref || github.sha }}
@@ -66,6 +65,12 @@ jobs:
 
       - name: Validate model catalog JSON
         run: npm run check:model-catalog
+
+      - name: Fetch the published release tag missing from the fork
+        if: github.repository != 'earendil-works/pi'
+        run: |
+          tag="v$(npm view @earendil-works/pi-ai version)"
+          git fetch --no-tags --depth=1 https://github.com/earendil-works/pi.git "refs/tags/$tag:refs/tags/$tag"
 
       # pi.dev serves the catalog to released pi >= MINIMUM_PI_VERSION. Fail before
       # publishing if the latest release's code cannot handle it.

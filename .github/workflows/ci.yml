@@ -29,8 +29,19 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      - name: Build
-        run: npm run build
+      # This checkout tests model IDs added after v1.6.1 and retired from the live catalog.
+      # Use the verified v1.7.0 catalog for CI only. Refresh it when updating the test fixtures.
+      - &build
+        name: Build
+        env:
+          CI_CATALOG_SHA256: 2f6cbe020a6095e2cd6279b360702a5710daccd35a7d105e74f8bedacb503754
+        run: |
+          catalog="$RUNNER_TEMP/models.all.json"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://pi.dev/api/models/revisions/sha256-$CI_CATALOG_SHA256?types=chat,image,classifier" -o "$catalog"
+          printf '%s  %s\n' "$CI_CATALOG_SHA256" "$catalog" | sha256sum --check
+          node packages/ai/scripts/hydrate-model-catalog.ts "$catalog"
+          npm run build:offline
 
       # Previews are published for main, release tags and PRs from branches of this repo only (see preview-packages.yml).
       - name: Pack preview packages
@@ -52,11 +63,17 @@ jobs:
       - name: Check
         run: npm run check
 
-      # The checkout has no tags; the released changelog sections are compared with the newest release tag.
-      - name: Fetch the newest release tag
+      # A fork may lack release tags or trail upstream. Compare with the release it is based on.
+      - name: Fetch the release tag for the changelog check
         run: |
-          tag=$(git ls-remote --tags --sort=-v:refname origin 'v*.*.*' | grep -v '\^{}' | head -1 | sed 's#.*refs/tags/##')
-          git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          if [[ "$GITHUB_REPOSITORY" == "earendil-works/pi" ]]; then
+            source=origin
+            tag=$(git ls-remote --tags --sort=-v:refname origin 'v*.*.*' | grep -v '\^{}' | head -1 | sed 's#.*refs/tags/##')
+          else
+            source=https://github.com/earendil-works/pi.git
+            tag="v$(node -p 'require("./packages/coding-agent/package.json").version')"
+          fi
+          git fetch --no-tags --depth=1 "$source" "refs/tags/$tag:refs/tags/$tag"
 
       - name: Check released changelog sections
         run: npm run check:released-changelogs
@@ -94,8 +111,7 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
-      - name: Build
-        run: npm run build
+      - *build
 
       - name: Build the pi-env daemon
         if: matrix.name == 'other'

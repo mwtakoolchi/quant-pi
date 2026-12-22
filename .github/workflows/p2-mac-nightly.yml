@@ -16,8 +16,7 @@
 name: p2-mac nightly
 
 on:
-  schedule:
-    - cron: "0 3 * * *"
+  # This fork does not publish nightly builds to the upstream distribution service.
   workflow_dispatch:
     inputs:
       sha:
