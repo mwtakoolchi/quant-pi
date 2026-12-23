@@ -1,10 +1,9 @@
 # Quant Pi
 
 This is the Pi fork for [Quant Agent](https://github.com/mwtakoolchi/quant_agent).
-This integration merges upstream tag `v1.10.0`
-(`23b38e60d3506a7fefc2b31db65e680f4d7a8350`) into the Quant v1.8.0 SDK.
-Upstream's MIT license
-and attribution remain in place. Package names stay unchanged so the SDK
+The `quant/v1.11.0` branch merges [upstream v1.11.0](https://github.com/earendil-works/pi/releases/tag/v1.11.0)
+(`968e93846beaa5c881d32ed95dd8b7be072e323f`) into the Quant v1.10.0 SDK.
+Upstream's MIT license and attribution remain in place. Package names stay unchanged so the SDK
 dependency graph can be consumed as one coherent artifact set.
 
 The fork owns terminal/session SDK customizations. Quant Agent owns account
@@ -33,26 +32,28 @@ current Quant integration branch, then merge the selected release tag. Resolve
 and review the small customization delta. Read API/provider changes, regenerate
 the dependency lock if required with install hooks disabled, then run the checks below.
 
-For v1.10.0, the catalog pinned in the upstream Nix build omits a model
-required by the tag's typed tests. Use the official v1.10.0 pi-ai package
-as a data source only. Verify its exact SHA-512 before reading the JSON files.
-All JavaScript and declarations are built locally. The two Chord examples
-include the lint fixes from upstream `7175d0663`.
+For v1.11.0, use Node 26.15.1 for the full monorepo check including Roam.
+The SDK uses the catalog pinned by the release in `nix/model-catalog.json`.
+Verify its SHA-256 before hydrating the provider data. Build all JavaScript
+and declarations locally. Keep the fork's coding-agent pins for minimatch
+11.0.19 and [semver 7.8.6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6).
+Roam also pins semver 7.8.6. Regenerate the installer lock whenever these
+SDK dependencies change.
 
 ```sh
 set -eu
 npm ci --ignore-scripts
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-npm pack --ignore-scripts --pack-destination "$scratch" @earendil-works/pi-ai@1.10.0
-archive="$scratch/earendil-works-pi-ai-1.10.0.tgz"
-test "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = 'hLqgzg3X5kNHgNAHo38LX/er0U3nDpsoO/bWRpGu79LcHzXv95oN1kuGx3xJBBIOu4TdEWhbZ0os2Bz7DEon8g=='
-mkdir -p packages/ai/src/providers/data
-tar -xzf "$archive" --no-same-owner --strip-components=4 -C packages/ai/src/providers/data \
-  --wildcards 'package/dist/providers/data/*.json'
+revision=$(node -p 'require("./nix/model-catalog.json").revision')
+curl -qfsS --proto '=https' -o "$scratch/catalog.json" \
+  "https://pi.dev/api/models/revisions/${revision}?types=chat,image,classifier"
+echo "${revision#sha256-}  $scratch/catalog.json" | sha256sum --check
+node packages/ai/scripts/hydrate-model-catalog.ts "$scratch/catalog.json"
 npm run check:model-data
 npm run build:offline
-npm run check
+CI=1 npm run check
+node --test scripts/declaration-json-imports.test.mjs scripts/package-artifacts.test.mjs
 cd packages/coding-agent
 node ../../node_modules/vitest/dist/cli.js --run test/quant-identity.test.ts test/config.test.ts
 cd ../ai
@@ -75,8 +76,9 @@ Quant Agent must consume the complete required Pi package cohort from this
 artifact set and record both source and tarball hashes. Its account transports,
 tool routing, session restore, cancellation, unknown-result handling and actual
 terminal startup/exit tests must pass before selecting the new product package.
-Exchange validation is separate; a Pi upgrade must not automatically launch a
-trading runtime. Keep the previous installed product available for rollback.
+Exchange validation is separate. A Pi upgrade must leave stopped trading
+services stopped and keep active recording workers running. Retire the
+previous installation after verification, preserving frozen research inputs.
 
 Do not commit `node_modules`, `dist`, tarballs, sessions, local account files or
 provider credentials. Remove temporary build outputs after consumer acceptance;
