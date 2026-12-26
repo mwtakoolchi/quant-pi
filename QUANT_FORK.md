@@ -1,8 +1,8 @@
 # Quant Pi
 
 This is the Pi fork for [Quant Agent](https://github.com/mwtakoolchi/quant_agent).
-The `quant/v1.11.0` branch merges [upstream v1.11.0](https://github.com/earendil-works/pi/releases/tag/v1.11.0)
-(`968e93846beaa5c881d32ed95dd8b7be072e323f`) into the Quant v1.10.0 SDK.
+The `quant/v1.12.0` branch merges [upstream v1.12.0](https://github.com/earendil-works/pi/releases/tag/v1.12.0)
+(`145f6b3a1f9239e82e587ad60a17290227ae1b55`) into the Quant v1.11.0 SDK.
 Upstream's MIT license and attribution remain in place. Package names stay unchanged so the SDK
 dependency graph can be consumed as one coherent artifact set.
 
@@ -32,12 +32,12 @@ current Quant integration branch, then merge the selected release tag. Resolve
 and review the small customization delta. Read API/provider changes, regenerate
 the dependency lock if required with install hooks disabled, then run the checks below.
 
-For v1.11.0, use Node 26.15.1 for the full monorepo check including Roam.
+For v1.12.0, use Node 26.15.1 for the full monorepo check including Roam.
 The SDK uses the catalog pinned by the release in `nix/model-catalog.json`.
 Verify its SHA-256 before hydrating the provider data. Build all JavaScript
-and declarations locally. Keep the fork's coding-agent pins for minimatch
-11.0.19 and [semver 7.8.6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6).
-Roam also pins semver 7.8.6. Regenerate the installer lock whenever these
+and declarations locally. Keep the fork's coding-agent pin for minimatch
+11.0.19. Upstream now pins [semver 7.8.6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)
+in both coding-agent and Roam. Regenerate the installer lock whenever these
 SDK dependencies change.
 
 ```sh
